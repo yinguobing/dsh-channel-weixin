@@ -1,7 +1,6 @@
 {
   "name": "dsh-channel-weixin",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.5.0",
   "type": "module",
   "description": "Weixin (ClawBot / iLink) channel for DeepSeek Harness: QR login, long-poll, DSH sessions",
   "main": "./src/plugin.mjs",
@@ -16,6 +15,30 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-0 <1.0.0"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "channel",
+    "weixin",
+    "wechat",
+    "clawbot",
+    "ilink"
+  ],
+  "license": "MIT",
+  "author": "yinguobing",
+  "homepage": "https://github.com/yinguobing/dsh-channel-weixin#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yinguobing/dsh-channel-weixin.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yinguobing/dsh-channel-weixin/issues"
   },
   "files": [
     "src/",

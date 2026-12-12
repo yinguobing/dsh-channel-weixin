@@ -11,6 +11,21 @@ import { fetchInboundFile, fetchInboundImage, sniffMime, DEFAULT_CDN_BASE } from
 export const name = 'weixin-channel';
 export const inject = ['agents'];
 
+/** 版本号只认 package.json 一处：日志和 npm 上那个数字必须是同一个。 */
+const VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version ?? 'unknown';
+  } catch {
+    return 'unknown';
+  }
+})();
+
+/** 会话的写句柄已经被别人占着 —— DSH 会拒绝第二个人 open（进程内登记 + session.lock 的 flock）。 */
+function isOwnedElsewhere(error) {
+  return error?.name === 'SessionAlreadyOwnedError'
+    || /already owned by an active write handle/i.test(String(error?.message ?? ''));
+}
+
 function dshHome() {
   return process.env.DSH_HOME ? path.resolve(process.env.DSH_HOME) : path.join(os.homedir(), '.dsh');
 }
@@ -89,13 +104,31 @@ class WeixinChannel {
     this.owned = new Set(); // Agent instances created by this channel
     this.ownedSessions = new Set();
     this.pendingApprovals = new Map(); // userId -> { resolve, timer, agent }
-    this.contextTokens = new Map(); // userId -> 最近一次 context_token
+    this.contextFile = path.join(cfg.accountsDir, `context-${account.accountId}.json`);
+    this.contextTokens = this.loadContextTokens(); // userId -> 最近一次 context_token（落盘，供主动推送复用）
     this.sessionToUser = new Map(); // sessionId -> userId
     this.toolNames = new Map(); // `${sessionId}:${callId}` -> tool name
     this.allowFrom = cfg.allowFrom.length ? new Set(cfg.allowFrom) : new Set([account.userId].filter(Boolean));
     this.buf = loadSyncBuf(cfg.accountsDir, account.accountId);
     this.sessionFile = path.join(cfg.accountsDir, `sessions-${account.accountId}.json`);
     this.sessionMap = this.loadSessionMap();
+  }
+
+  loadContextTokens() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.contextFile, 'utf8'));
+      return new Map(Object.entries(raw));
+    } catch {
+      return new Map();
+    }
+  }
+
+  persistContextTokens() {
+    try {
+      fs.writeFileSync(this.contextFile, JSON.stringify(Object.fromEntries(this.contextTokens)), { mode: 0o600 });
+    } catch (err) {
+      this.log(`persist context tokens failed: ${err.message}`);
+    }
   }
 
   loadSessionMap() {
@@ -132,7 +165,9 @@ class WeixinChannel {
   async rotateSession(userId, reason) {
     const rec = this.agents.get(userId);
     if (rec) {
-      if (rec.handle) await Promise.resolve(rec.handle.dispose()).catch(() => {});
+      // dispose 失败要记下来：以前这里是 .catch(() => {})，agent 和它的写句柄会活着
+      // 而插件已经忘了它 —— 之后每条入站都撞同一把锁，永久 409（2026-12-12 就是这么坏的）
+      if (rec.handle) await Promise.resolve(rec.handle.dispose()).catch((err) => this.log(`dispose agent failed: ${err.message}`));
       this.owned.delete(rec.handle?.agent);
       this.ownedSessions.delete(rec.sessionId);
       this.sessionToUser.delete(rec.sessionId);
@@ -156,7 +191,7 @@ class WeixinChannel {
   }
 
   async start() {
-    this.log(`channel v0.5.0 starting (inbound+outbound media)`);
+    this.log(`channel v${VERSION} starting (inbound+outbound media)`);
     this.attachmentsReady = new Promise((resolve) => {
       const timer = setTimeout(resolve, 5000);
       this.ctx.inject(['attachments'], (scope) => {
@@ -265,7 +300,10 @@ class WeixinChannel {
       return;
     }
 
-    if (msg.context_token) this.contextTokens.set(from, msg.context_token);
+    if (msg.context_token) {
+      this.contextTokens.set(from, msg.context_token);
+      this.persistContextTokens();
+    }
 
     const built = await this.buildPromptParts(msg);
     const text = built.text;
@@ -382,16 +420,41 @@ class WeixinChannel {
         this.log(`send tool registration failed: ${err.message}`);
       }
     };
+    const open = async () => {
+      try {
+        return await this.ctx.agents.create({
+          sessionId: rec.sessionId,
+          meta,
+          agentOptions,
+          setup,
+        });
+      } catch (err) {
+        if (!/already exists/i.test(String(err?.message ?? ''))) throw err;
+        return await this.ctx.agents.resume({ resumeSessionId: rec.sessionId, agentOptions, setup });
+      }
+    };
+
     try {
-      rec.handle = await this.ctx.agents.create({
-        sessionId: rec.sessionId,
-        meta,
-        agentOptions,
-        setup,
-      });
+      rec.handle = await open();
     } catch (err) {
-      if (!/already exists/i.test(String(err?.message ?? ''))) throw err;
-      rec.handle = await this.ctx.agents.resume({ resumeSessionId: rec.sessionId, agentOptions, setup });
+      // 这个进程里可能有另一个 agent 正占着这个会话的写句柄：Web GUI 打开过同一个会话、
+      // 上一次 dispose 没落地、或者插件实例重建过而 agent 还活着。DSH 的 Web 层
+      // （dsh-api-session-controller）遇到同一种错误会**复用那个还活着的 agent**，
+      // 这里照抄；实在借不到就换一个新会话，别让用户的消息烂在门口。
+      // 不这么做的话，通道会永久卡死：每一条入站都撞同一把锁，直到进程重启。
+      if (!isOwnedElsewhere(err)) throw err;
+      const live = this.ctx.agents.get(rec.sessionId);
+      if (live) {
+        rec.handle = { agent: live, adopted: true, dispose: async () => {} };
+        this.log(`session ${rec.sessionId} 的写句柄在别人手上，复用那个活着的 agent`);
+      } else {
+        const stale = rec.sessionId;
+        await this.rotateSession(userId, 'write handle held by another owner');
+        rec.sessionId = this.sessionIdForUser(userId);
+        rec.handle = await open();
+        this.agents.set(userId, rec);
+        this.log(`session ${stale} 被外部写句柄占着且借不到，已换新会话 ${rec.sessionId}`);
+      }
     }
     this.owned.add(rec.handle.agent);
     this.ownedSessions.add(rec.sessionId);
@@ -593,9 +656,18 @@ class WeixinChannel {
         return;
       }
       this.log(`turn failed: ${err.message}`);
+      // 手里的句柄可能已经指望不上了（典型：复用的是别的页面那个 agent，结果它先关了）。
+      // 丢掉引用，下一条消息重开 —— open 路径现在会复用活着的 agent 或换新会话，
+      // 而留着这个死句柄只会让之后每一条都失败。
+      if (rec) rec.handle = undefined;
       const archived = rec && this.isArchived(rec.sessionId);
       if (archived) await this.rotateSession(userId, 'archived during turn');
-      const note = archived ? '会话已在 Web 中归档，下一条消息会开始新会话。' : `处理失败：${err.message}`;
+      // 英文异常原文留给日志，微信里只说人话
+      const note = archived
+        ? '会话已在 Web 中归档，下一条消息会开始新会话。'
+        : isOwnedElsewhere(err)
+          ? '处理失败：这条没进会话（会话被另一个写句柄占着），重发一次试试。'
+          : '处理失败：这条没进去。原因是通道出了点状况，细节我记在日志里了。';
       await this.ilink.sendText(userId, note, { contextToken: contextToken ?? this.contextTokens.get(userId) }).catch(() => {});
     } finally {
       if (typingTimer) clearInterval(typingTimer);

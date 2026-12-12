@@ -37,7 +37,28 @@ DSH 的微信通道插件：通过微信官方 **ClawBot / iLink** 通道（扫�
 | 工作区 | 会话自动挂进 cwd 对应的 workspace，Web 侧边栏可见 |
 | 安全 | `allowFrom` 白名单；默认只允许扫码绑定的本人 |
 
-## 安装到 web profile
+## 安装
+
+### 方式一：npm（推荐）
+
+在 DSH 的「插件 → 添加插件 → 安装第三方插件」里填 `dsh-channel-weixin`，装上后启用，重启宿主。
+
+命令行等价（`dsh plugin` 只是把参数转给 profile 目录里的 pnpm，**bundle 要自己补**）：
+
+```bash
+dsh plugin --profile web add dsh-channel-weixin
+# 然后到 ~/.dsh/profiles/web/package.json 的 dsh.profile.bundles 里加一行：
+#   "dsh-channel-weixin"
+```
+
+扫码登录，bin 随包装在 profile 的 `node_modules/.bin/` 里：
+
+```bash
+~/.dsh/profiles/web/node_modules/.bin/dsh-weixin-login
+systemctl --user restart dsh-web
+```
+
+### 方式二：从源码（要改代码时用）
 
 ```bash
 cd ~/dsh-channel-weixin
@@ -66,10 +87,10 @@ systemctl --user restart dsh-web.service
 
 ## 在另一台机器安装
 
-前置：Node 22+、已安装 `dsh`（`npm i -g @deepseek-ai/dsh`）、`pnpm`、私有仓库访问权限（`gh auth login` 或 SSH key）。
+前置：Node 22+、已安装 `dsh`（`npm i -g @deepseek-ai/dsh`）、`pnpm`。只想用的话走上面的 npm 方式，这一节是从源码装。
 
 ```bash
-# 1. 克隆（仓库是 private）
+# 1. 克隆
 gh repo clone yinguobing/dsh-channel-weixin ~/dsh-channel-weixin
 
 # 2. 确保 web profile 已初始化
