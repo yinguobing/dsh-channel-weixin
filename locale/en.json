@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Weixin channel",
+    "description": "Use WeChat as a frontend for DSH: after a QR login, each message you send in WeChat reaches a DSH agent, and replies, typing state and approval requests come back to WeChat. No public IP, domain or port required."
+  }
+}
