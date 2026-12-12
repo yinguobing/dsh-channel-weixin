@@ -38,8 +38,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
-          # 刻意不写 registry-url：那会在 .npmrc 里塞一个空 _authToken，
+          # 刻意不写 cache：这个包零依赖、没有 lockfile，开着 cache: npm 会直接失败
+          # （"Dependencies lock file is not found"，2026-12-12 第一次跑就撞上）
+          # 也刻意不写 registry-url：那会在 .npmrc 里塞一个空 _authToken，
           # 而 Trusted Publishing 要的是「没有 token」，让 npm 自己走 OIDC
 
       - name: 版本号与 tag 必须一致
